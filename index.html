@@ -101,6 +101,11 @@
   .tile.focused { grid-column: 1/-1; order: -1; border-color: var(--accent); }
   .tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .tile.focused video { object-fit: contain; }
+  .tile video { transform-origin: 0 0; will-change: transform; }
+  .tile.focused { touch-action: pan-y; }
+  .tile.focused.zoomed { touch-action: none; }
+  .tile-trk { position: absolute; display: none; border: 2px solid var(--accent3); border-radius: 4px; box-shadow: 0 0 8px rgba(57,255,106,0.6); pointer-events: none; z-index: 2; }
+  .tile-zoom { position: absolute; right: 6px; bottom: 8px; display: none; background: rgba(0,0,0,0.6); color: var(--accent); font-family: var(--mono); font-size: 0.62rem; padding: 2px 6px; border-radius: 3px; pointer-events: none; z-index: 2; }
   .tile::after { content: ''; position: absolute; inset: 0; border: 3px solid transparent; border-radius: 8px; pointer-events: none; transition: border-color 0.2s; }
   .tile.sound::after { border-color: var(--accent3); }
   .tile.motion::after { border-color: var(--accent2); }
@@ -221,6 +226,15 @@
 
   <div id="focusBar" style="display:none">
     <button class="talk-btn" id="talkBtn">🎙 HOLD TO TALK</button>
+    <div class="info-card" style="margin-top:12px">
+      <div class="info-label">ZOOM <span id="zoomVal" style="color:var(--accent)">1.0x</span></div>
+      <div class="slider-row"><span>1x</span><input type="range" id="zoomSlider" min="10" max="60" value="10" oninput="onZoomSlider(this.value)"><span>6x</span></div>
+      <div class="controls">
+        <button class="btn" id="trackBtn" onclick="toggleTrack()">◎ TRACK: OFF</button>
+        <button class="btn" onclick="resetZoom()">↺ RESET ZOOM</button>
+      </div>
+      <p class="help" id="trackHint">Pinch the picture to zoom, drag to pan. Track keeps the zoom centred on whatever moves (Ella).</p>
+    </div>
     <div class="controls">
       <button class="btn success" id="startRecBtn" onclick="startRecording()">⏺ RECORD</button>
       <button class="btn danger" id="stopRecBtn" onclick="stopRecording()" disabled>■ STOP REC</button>
@@ -782,6 +796,7 @@ function clearVideo(code) {
   if (r.video) r.video.srcObject = null;
   if (r.audio) r.audio.srcObject = null;
   r.stream = null; r.analyser = null; r.analyserStream = null; r.prev = null;
+  r.trkHist = []; r.trkRect = null;
   if (r.meterEl) r.meterEl.style.width = '0';
 }
 
@@ -888,9 +903,12 @@ function buildTile(code) {
   const lab = document.createElement('div'); lab.className = 'tile-label';
   const st = document.createElement('div'); st.className = 'tile-state';
   const meter = document.createElement('div'); meter.className = 'tile-meter';
-  t.append(v, lab, st, meter);
-  t.addEventListener('click', () => onTileTap(code));
-  Object.assign(r, { tile: t, video: v, labelEl: lab, stateEl: st, meterEl: meter });
+  const trk = document.createElement('div'); trk.className = 'tile-trk';
+  const zb = document.createElement('div'); zb.className = 'tile-zoom';
+  t.append(v, lab, st, meter, trk, zb);
+  t.addEventListener('click', () => { if (r.gMoved) { r.gMoved = false; return; } onTileTap(code); });
+  Object.assign(r, { tile: t, video: v, labelEl: lab, stateEl: st, meterEl: meter, trkEl: trk, zoomEl: zb });
+  attachGestures(code, t);
   updateTile(code);
   return t;
 }
@@ -934,6 +952,11 @@ function setFocus(code) {
     if (r.conn && r.authed) send(r.conn, { type: 'quality', level: f ? 'high' : 'low' });
   });
   $('grid').classList.toggle('has-focus', !!code);
+  cams.forEach(c => {
+    const r = rt[c.code]; if (!r) return;
+    if (c.code !== code && r.view) { r.view.z = 1; r.view.cx = r.view.cy = r.view.tcx = r.view.tcy = 0.5; r.view.track = false; }
+    applyView(c.code);
+  });
   updateFocusUI();
 }
 
@@ -941,6 +964,7 @@ function updateFocusUI() {
   $('focusBar').style.display = focusCode ? 'block' : 'none';
   $('gridHint').style.display = cams.length && !focusCode ? 'block' : 'none';
   resetTalkBtn();
+  updateZoomUI();
   const rec = isRecording();
   $('startRecBtn').disabled = rec; $('stopRecBtn').disabled = !rec;
 }
@@ -1043,6 +1067,189 @@ const tb = $('talkBtn');
 tb.addEventListener('pointerdown', talkDown);
 ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => tb.addEventListener(ev, talkUp));
 tb.addEventListener('contextmenu', e => e.preventDefault());
+
+// ── Zoom & tracking (viewer side, enlarged camera only) ────────────────────
+const MAX_ZOOM = 6;
+function viewOf(r) { return r.view || (r.view = { z: 1, cx: 0.5, cy: 0.5, tcx: 0.5, tcy: 0.5, track: false }); }
+function clampView(v) {
+  v.z = Math.min(MAX_ZOOM, Math.max(1, v.z));
+  const h = 0.5 / v.z;
+  v.cx = Math.min(1 - h, Math.max(h, v.cx));
+  v.cy = Math.min(1 - h, Math.max(h, v.cy));
+  v.tcx = Math.min(1 - h, Math.max(h, v.tcx));
+  v.tcy = Math.min(1 - h, Math.max(h, v.tcy));
+}
+function applyView(code) {
+  const r = rt[code]; if (!r || !r.video || !r.tile) return;
+  const v = viewOf(r), f = focusCode === code;
+  clampView(v);
+  const zoomed = f && v.z > 1.001;
+  const W = r.tile.clientWidth, H = r.tile.clientHeight, s = zoomed ? v.z : 1;
+  const tx = zoomed ? W / 2 - v.cx * s * W : 0, ty = zoomed ? H / 2 - v.cy * s * H : 0;
+  r.tile.classList.toggle('zoomed', zoomed);
+  r.video.style.transform = zoomed ? 'translate(' + tx + 'px,' + ty + 'px) scale(' + s + ')' : '';
+  r.zoomEl.style.display = f && (zoomed || v.track) ? 'block' : 'none';
+  r.zoomEl.textContent = v.z.toFixed(1) + 'x' + (v.track ? ' · TRACK' : '');
+  const q = r.trkRect;
+  if (f && v.track && q && Date.now() - q.t < 1500) {
+    const e = r.trkEl.style;
+    e.display = 'block';
+    e.left = (q.x0 * W * s + tx) + 'px'; e.top = (q.y0 * H * s + ty) + 'px';
+    e.width = ((q.x1 - q.x0) * W * s) + 'px'; e.height = ((q.y1 - q.y0) * H * s) + 'px';
+  } else r.trkEl.style.display = 'none';
+}
+function updateZoomUI() {
+  const r = focusCode && rt[focusCode], v = r ? viewOf(r) : null;
+  $('zoomSlider').value = v ? Math.round(v.z * 10) : 10;
+  $('zoomVal').textContent = (v ? v.z : 1).toFixed(1) + 'x';
+  $('trackBtn').textContent = '◎ TRACK: ' + (v && v.track ? 'ON' : 'OFF');
+  $('trackBtn').classList.toggle('success', !!(v && v.track));
+  if (!(v && v.track)) $('trackHint').textContent = 'Pinch the picture to zoom, drag to pan. Track keeps the zoom centred on whatever moves (Ella).';
+}
+function onZoomSlider(val) {
+  const r = focusCode && rt[focusCode]; if (!r) return;
+  viewOf(r).z = +val / 10;
+  applyView(focusCode); updateZoomUI();
+}
+function resetZoom() {
+  const r = focusCode && rt[focusCode]; if (!r) return;
+  const v = viewOf(r);
+  v.z = 1; v.cx = v.cy = v.tcx = v.tcy = 0.5; v.track = false;
+  applyView(focusCode); updateZoomUI();
+}
+function toggleTrack() {
+  const r = focusCode && rt[focusCode];
+  if (!r || r.state !== 'live') { toast('Enlarge a live camera first'); return; }
+  const v = viewOf(r);
+  v.track = !v.track;
+  if (v.track) {
+    if (v.z < 1.5) v.z = 2;
+    r.trkHist = []; r.trkRect = null; v.tcx = v.cx; v.tcy = v.cy;
+    $('trackHint').textContent = 'Tracking: waiting for movement…';
+    startViewLoop();
+  }
+  applyView(focusCode); updateZoomUI();
+}
+let viewRaf = 0;
+function viewLoop() {
+  viewRaf = 0;
+  const r = focusCode && rt[focusCode]; if (!r) return;
+  const v = viewOf(r); if (!v.track) return;
+  v.cx += (v.tcx - v.cx) * 0.12; v.cy += (v.tcy - v.cy) * 0.12;
+  applyView(focusCode);
+  viewRaf = requestAnimationFrame(viewLoop);
+}
+function startViewLoop() { if (!viewRaf) viewRaf = requestAnimationFrame(viewLoop); }
+window.addEventListener('resize', () => { if (focusCode) applyView(focusCode); });
+
+// Pinch to zoom, drag to pan (only the enlarged tile reacts)
+function attachGestures(code, t) {
+  const pts = new Map(); let d0 = 1, z0 = 1, lx = 0, ly = 0, mv = 0;
+  const dist = () => { const a = [...pts.values()]; return Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1; };
+  t.addEventListener('pointerdown', e => {
+    const r = rt[code]; if (!r) return;
+    if (pts.size === 0) { r.gMoved = false; mv = 0; }
+    if (focusCode !== code) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { t.setPointerCapture(e.pointerId); } catch (err) {}
+    if (pts.size === 2) { d0 = dist(); z0 = viewOf(r).z; r.gMoved = true; }
+    lx = e.clientX; ly = e.clientY;
+  });
+  t.addEventListener('pointermove', e => {
+    const r = rt[code]; if (!r || focusCode !== code || !pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const v = viewOf(r);
+    if (pts.size >= 2) { v.z = z0 * dist() / d0; applyView(code); updateZoomUI(); return; }
+    const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    mv += Math.hypot(dx, dy);
+    if (mv < 6) return;
+    r.gMoved = true;
+    if (v.z <= 1.001) return;
+    const W = r.tile.clientWidth, H = r.tile.clientHeight;
+    v.cx -= dx / (W * v.z); v.cy -= dy / (H * v.z);
+    v.tcx = v.cx; v.tcy = v.cy;
+    if (v.track) { v.track = false; updateZoomUI(); toast('Tracking off (you panned manually)'); }
+    applyView(code);
+  });
+  const up = e => {
+    pts.delete(e.pointerId);
+    if (pts.size === 1) { const p = [...pts.values()][0]; lx = p.x; ly = p.y; }
+  };
+  t.addEventListener('pointerup', up);
+  t.addEventListener('pointercancel', up);
+}
+
+// Where the picture sits inside the tile (object-fit: contain), as fractions of the tile
+function contentBox(r) {
+  const W = r.tile.clientWidth, H = r.tile.clientHeight, vw = r.video.videoWidth, vh = r.video.videoHeight;
+  if (!vw || !vh || !W || !H) return null;
+  const sc = Math.min(W / vw, H / vh), cw = vw * sc, ch = vh * sc;
+  return { ox: (W - cw) / 2 / W, oy: (H - ch) / 2 / H, fw: cw / W, fh: ch / H };
+}
+
+// Movement tracker: compares the picture with one from ~0.4s ago, finds the biggest
+// cluster of changed blocks, and steers the zoomed view toward it.
+const tCanvas = document.createElement('canvas'); tCanvas.width = 160; tCanvas.height = 90;
+const tCtx = tCanvas.getContext('2d', { willReadFrequently: true });
+const GW = 32, GH = 18;
+setInterval(() => {
+  const r = focusCode && rt[focusCode];
+  if (!r || !r.video || r.state !== 'live' || r.video.readyState < 2) return;
+  const v = viewOf(r); if (!v.track) return;
+  let d;
+  try { tCtx.drawImage(r.video, 0, 0, 160, 90); d = new Uint8ClampedArray(tCtx.getImageData(0, 0, 160, 90).data); } catch (e) { return; }
+  const hist = r.trkHist || (r.trkHist = []);
+  hist.push(d); if (hist.length > 4) hist.shift();
+  if (hist.length < 4) return;
+  const ref = hist[0];
+  const cells = new Uint8Array(GW * GH); let active = 0;
+  for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) {
+    let n = 0;
+    for (let y = gy * 5; y < gy * 5 + 5; y++) for (let x = gx * 5; x < gx * 5 + 5; x++) {
+      const i = (y * 160 + x) * 4;
+      if (Math.abs(d[i] - ref[i]) + Math.abs(d[i + 1] - ref[i + 1]) + Math.abs(d[i + 2] - ref[i + 2]) > 60) n++;
+    }
+    if (n >= 6) { cells[gy * GW + gx] = 1; active++; }
+  }
+  let best = null;
+  if (active && active < GW * GH * 0.5) { // ignore whole-picture changes (lighting, exposure)
+    const seen = new Uint8Array(GW * GH);
+    for (let s = 0; s < cells.length; s++) {
+      if (!cells[s] || seen[s]) continue;
+      const stack = [s]; seen[s] = 1;
+      let n = 0, x0 = GW, y0 = GH, x1 = -1, y1 = -1;
+      while (stack.length) {
+        const c = stack.pop(), cx = c % GW, cy = (c / GW) | 0;
+        n++; x0 = Math.min(x0, cx); x1 = Math.max(x1, cx); y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= GW || ny >= GH) continue;
+          const k = ny * GW + nx;
+          if (cells[k] && !seen[k]) { seen[k] = 1; stack.push(k); }
+        }
+      }
+      if (!best || n > best.n) best = { n, x0, y0, x1, y1 };
+    }
+  }
+  const cb = contentBox(r);
+  if (!best || best.n < 3 || !cb) {
+    if (Date.now() - (r.trkSeen || 0) > 2000) $('trackHint').textContent = 'Tracking: waiting for movement…';
+    return;
+  }
+  r.trkSeen = Date.now();
+  $('trackHint').textContent = 'Tracking: following movement';
+  const q = {
+    x0: cb.ox + (best.x0 / GW) * cb.fw, x1: cb.ox + ((best.x1 + 1) / GW) * cb.fw,
+    y0: cb.oy + (best.y0 / GH) * cb.fh, y1: cb.oy + ((best.y1 + 1) / GH) * cb.fh, t: Date.now()
+  };
+  const o = r.trkRect;
+  if (o && Date.now() - o.t < 1500) for (const k of ['x0', 'x1', 'y0', 'y1']) q[k] = o[k] * 0.5 + q[k] * 0.5;
+  r.trkRect = q;
+  v.tcx = v.tcx * 0.4 + ((q.x0 + q.x1) / 2) * 0.6;
+  v.tcy = v.tcy * 0.4 + ((q.y0 + q.y1) / 2) * 0.6;
+  clampView(v);
+  startViewLoop();
+}, 140);
 
 // ── Motion & sound alerts ──────────────────────────────────────────────────
 const mCanvas = document.createElement('canvas'); mCanvas.width = 80; mCanvas.height = 45;
