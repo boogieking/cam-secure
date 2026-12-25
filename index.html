@@ -218,7 +218,7 @@
     <div class="slider-row"><span>LESS</span><input type="range" id="camMotion" min="5" max="50" value="30"><span>MORE</span></div>
     <div class="info-label" style="margin-top:14px">Sound sensitivity</div>
     <div class="slider-row"><span>LESS</span><input type="range" id="camSound" min="5" max="55" value="30"><span>MORE</span></div>
-    <p class="help">When motion or sound is detected, this phone records a clip, keeps it in its Clips tab and sends a copy to the viewer.</p>
+    <p class="help">When motion or sound is detected, this phone records a clip and sends it to the viewer, then removes its own copy once the viewer has it.</p>
   </div>
 
   <div class="section-head">ACTIVITY LOG</div>
@@ -284,7 +284,7 @@
   <div class="clips-list" id="clipsList"></div>
   <div class="empty-state" id="clipsEmpty"></div>
   <button class="btn full danger" style="width:100%;margin-top:14px" onclick="deleteAllNew()">DELETE ALL NEW</button>
-  <p class="help">Clips stay on this phone until you delete them. NEW means not kept yet: tap KEEP on the ones worth saving, then delete the rest in one go. Camera phones send each new clip to the viewer automatically.</p>
+  <p class="help">Clips stay on this phone until you delete them. NEW means not kept yet: tap KEEP on the ones worth saving, then delete the rest in one go. Clips from the cameras move to the viewer, and the camera phone deletes its copy once the viewer has it. Handle everything on the viewer.</p>
 </div>
 
 <!-- SETTINGS PANEL -->
@@ -518,6 +518,7 @@ function onViewerMsg(conn, msg) {
     send(conn, { type: 'auth', ok: true, name: myName, streaming: !!localStream });
     log('camLog', 'Viewer connected', 'ok');
     if (localStream) callViewer(conn.peer);
+    sendPendingClips(conn);
     updateCamStatus();
     return;
   }
@@ -525,6 +526,7 @@ function onViewerMsg(conn, msg) {
   if (!v || v.conn !== conn) return;
   if (msg.type === 'quality') { v.quality = msg.level === 'high' ? 'high' : 'low'; applyQuality(v); }
   else if (msg.type === 'talk') { v.talking = !!msg.on; setTalkBadge(); }
+  else if (msg.type === 'clipAck') { const c = clips.find(x => x.cid === msg.id); if (c) deleteClip(c.id, false); }
 }
 
 function dropViewer(id, conn) {
@@ -1412,7 +1414,7 @@ function clipStore(db, mode) { return db.transaction('clips', mode).objectStore(
 function dbPutClip(c) {
   clipReady.then(db => {
     if (!db) return;
-    try { clipStore(db, 'readwrite').put({ id: c.id, name: c.name, blob: c.blob, duration: c.duration, ts: c.ts, source: c.source, kept: c.kept }); } catch (e) {}
+    try { clipStore(db, 'readwrite').put({ id: c.id, name: c.name, blob: c.blob, duration: c.duration, ts: c.ts, source: c.source, kept: c.kept, cid: c.cid }); } catch (e) {}
   });
 }
 function dbDelClip(id) { clipReady.then(db => { if (db) try { clipStore(db, 'readwrite').delete(id); } catch (e) {} }); }
@@ -1512,7 +1514,19 @@ function addClip(c) {
 }
 
 // Camera phone: send a finished clip to a viewer in small pieces, so the link stays responsive
+const sendingClips = new Set();
 async function sendClip(conn, blob, meta) {
+  if (!conn || !conn.open) return;
+  const key = conn.peer + ':' + meta.id;
+  if (sendingClips.has(key)) return;
+  sendingClips.add(key);
+  try { await sendClipNow(conn, blob, meta); } finally { sendingClips.delete(key); }
+}
+// A viewer that connects later still gets every clip it has not confirmed yet
+function sendPendingClips(conn) {
+  clips.filter(c => c.cid).forEach(c => sendClip(conn, c.blob, { id: c.cid, name: c.name, duration: c.duration, ts: c.ts, mime: c.blob.type }).catch(() => {}));
+}
+async function sendClipNow(conn, blob, meta) {
   if (!conn || !conn.open) return;
   const buf = await blob.arrayBuffer();
   const CH = 16000, total = Math.ceil(buf.byteLength / CH);
@@ -1538,10 +1552,14 @@ function onClipMsg(code, msg) {
   }
   const t = inc[msg.id]; delete inc[msg.id];
   if (!t || t.got !== t.meta.total) { log('viewerLog', nameOf(code) + ': clip transfer incomplete', 'err'); return; }
-  const blob = new Blob(t.parts, { type: (t.meta.mime || 'video/webm').split(';')[0] });
-  addClip({ name: t.meta.name, blob, duration: t.meta.duration, ts: t.meta.ts, source: nameOf(code) });
-  log('viewerLog', nameOf(code) + ': clip received', 'ok');
-  toast('New clip from ' + nameOf(code));
+  const cid = code + ':' + msg.id;
+  if (!clips.some(c => c.cid === cid)) {
+    const blob = new Blob(t.parts, { type: (t.meta.mime || 'video/webm').split(';')[0] });
+    addClip({ name: t.meta.name, blob, duration: t.meta.duration, ts: t.meta.ts, source: nameOf(code), cid });
+    log('viewerLog', nameOf(code) + ': clip received', 'ok');
+    toast('New clip from ' + nameOf(code));
+  }
+  send(r.conn, { type: 'clipAck', id: msg.id });
 }
 
 // ── Camera-side mic meter, detection & auto-record ─────────────────────────
@@ -1620,7 +1638,7 @@ function saveCamClip(chunks, mime, reason, started) {
   const blob = new Blob(chunks, { type: mime.split(';')[0] });
   const name = 'securecam_' + safeFile(myName) + '_' + nowStr() + '_' + reason + '.' + ext;
   const dur = Math.round((Date.now() - started) / 1000);
-  addClip({ name, blob, duration: dur, source: myName });
+  addClip({ name, blob, duration: dur, source: myName, cid: name });
   log('camLog', 'Clip saved: ' + name, 'ok');
   const meta = { id: name, name, duration: dur, ts: Date.now(), mime: blob.type };
   for (const v of viewers.values()) sendClip(v.conn, blob, meta).catch(() => {});
