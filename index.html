@@ -132,6 +132,13 @@
   .clip-meta { color: var(--dim); font-size: 0.6rem; }
   .empty-state { text-align: center; font-family: var(--mono); font-size: 0.7rem; color: var(--dim); padding: 30px; }
 
+  .clip-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+  .clip-card.kept { border-color: rgba(57,255,106,0.45); }
+  .clip-card video { width: 100%; max-height: 52vh; background: #000; border-radius: 6px; display: block; }
+  .clip-card .clip-name { margin-top: 8px; font-size: 0.8rem; }
+  .clip-card .clip-meta { margin-top: 2px; }
+  .clip-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+  .clip-actions .btn { padding: 12px 4px; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(120px); max-width: 90vw; text-align: center; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 20px; font-family: var(--mono); font-size: 0.75rem; color: var(--accent); z-index: 10000; transition: transform 0.3s; }
   .toast.show { transform: translateX(-50%) translateY(0); }
 
@@ -211,7 +218,7 @@
     <div class="slider-row"><span>LESS</span><input type="range" id="camMotion" min="5" max="50" value="30"><span>MORE</span></div>
     <div class="info-label" style="margin-top:14px">Sound sensitivity</div>
     <div class="slider-row"><span>LESS</span><input type="range" id="camSound" min="5" max="55" value="30"><span>MORE</span></div>
-    <p class="help">When motion or sound is detected, this phone records a clip and saves it to its Downloads folder. If Chrome asks to allow multiple downloads, tap Allow.</p>
+    <p class="help">When motion or sound is detected, this phone records a clip, keeps it in its Clips tab and sends a copy to the viewer.</p>
   </div>
 
   <div class="section-head">ACTIVITY LOG</div>
@@ -268,9 +275,16 @@
 
 <!-- CLIPS PANEL -->
 <div class="panel" id="panel-clips">
-  <div class="section-head">SAVED RECORDINGS</div>
+  <div class="controls" style="grid-template-columns:repeat(3,1fr);margin-top:0">
+    <button class="btn small" data-f="all" onclick="setClipFilter('all')">ALL</button>
+    <button class="btn small" data-f="new" onclick="setClipFilter('new')">NEW</button>
+    <button class="btn small" data-f="kept" onclick="setClipFilter('kept')">KEPT</button>
+  </div>
+  <div class="section-head">RECORDINGS</div>
   <div class="clips-list" id="clipsList"></div>
-  <p class="help">Clips are kept only until this page is closed. Tap Save to download them.</p>
+  <div class="empty-state" id="clipsEmpty"></div>
+  <button class="btn full danger" style="width:100%;margin-top:14px" onclick="deleteAllNew()">DELETE ALL NEW</button>
+  <p class="help">Clips stay on this phone until you delete them. NEW means not kept yet: tap KEEP on the ones worth saving, then delete the rest in one go. Camera phones send each new clip to the viewer automatically.</p>
 </div>
 
 <!-- SETTINGS PANEL -->
@@ -799,7 +813,7 @@ function clearVideo(code) {
   if (r.video) r.video.srcObject = null;
   if (r.audio) r.audio.srcObject = null;
   r.stream = null; r.analyser = null; r.analyserStream = null; r.prev = null;
-  r.trkHist = []; r.trkRect = null;
+  r.trkHist = []; r.trkRect = null; r.incoming = null;
   if (r.meterEl) r.meterEl.style.width = '0';
 }
 
@@ -830,6 +844,7 @@ function onCamMsg(code, conn, msg) {
       break;
     case 'name': setCamName(code, msg.name); break;
     case 'event': log('viewerLog', nameOf(code) + ': recording clip (' + msg.kind + ')', 'err'); break;
+    case 'clipStart': case 'clipPart': case 'clipEnd': onClipMsg(code, msg); break;
   }
 }
 
@@ -1377,30 +1392,156 @@ function saveClip(mime) {
   const blob = new Blob(recChunks, { type: mime.split(';')[0] });
   const safe = safeFile(nameOf(recCode));
   const name = 'clip_' + safe + '_' + nowStr() + '.' + ext;
-  addClip({ name, url: URL.createObjectURL(blob), duration: Math.round((Date.now() - recStartTime) / 1000) });
+  addClip({ name, blob, duration: Math.round((Date.now() - recStartTime) / 1000), source: nameOf(recCode) });
   log('viewerLog', 'Clip saved: ' + name, 'ok');
   toast('💾 Clip saved in Clips tab');
 }
 
-function renderClips() {
-  const list = $('clipsList'); list.innerHTML = '';
-  if (!clips.length) { list.innerHTML = '<div class="empty-state">No recordings yet.<br>Enlarge a camera in Viewer and tap Record.</div>'; return; }
-  clips.forEach(c => {
-    const item = document.createElement('div'); item.className = 'clip-item';
-    const left = document.createElement('div');
-    const n = document.createElement('div'); n.className = 'clip-name'; n.textContent = c.name;
-    const m = document.createElement('div'); m.className = 'clip-meta'; m.textContent = c.duration + 's';
-    left.append(n, m);
-    const b = document.createElement('button'); b.className = 'btn small'; b.textContent = '⬇ SAVE';
-    b.onclick = () => { const a = document.createElement('a'); a.href = c.url; a.download = c.name; a.click(); };
-    item.append(left, b); list.appendChild(item);
+// ── Clip library (stored on this phone, survives closing the page) ─────────
+const clipEls = new Map();
+let clipFilter = 'all';
+const clipReady = new Promise(res => {
+  try {
+    const rq = indexedDB.open('securecam-clips', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('clips', { keyPath: 'id' });
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => res(null);
+  } catch (e) { res(null); }
+});
+function clipStore(db, mode) { return db.transaction('clips', mode).objectStore('clips'); }
+function dbPutClip(c) {
+  clipReady.then(db => {
+    if (!db) return;
+    try { clipStore(db, 'readwrite').put({ id: c.id, name: c.name, blob: c.blob, duration: c.duration, ts: c.ts, source: c.source, kept: c.kept }); } catch (e) {}
   });
+}
+function dbDelClip(id) { clipReady.then(db => { if (db) try { clipStore(db, 'readwrite').delete(id); } catch (e) {} }); }
+function loadClips() {
+  clipReady.then(db => {
+    if (!db) { renderClips(); return; }
+    try {
+      const rq = clipStore(db, 'readonly').getAll();
+      rq.onsuccess = () => {
+        (rq.result || []).forEach(r => { if (!clips.some(c => c.id === r.id)) { r.url = URL.createObjectURL(r.blob); clips.push(r); } });
+        clips.sort((a, b) => b.ts - a.ts);
+        renderClips();
+      };
+      rq.onerror = () => renderClips();
+    } catch (e) { renderClips(); }
+  });
+}
+function fmtSize(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+function fmtWhen(ts) {
+  const d = new Date(ts);
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString('en-GB', { hour12: false }).slice(0, 5);
+}
+
+function buildClipEl(c) {
+  const el = document.createElement('div'); el.className = 'clip-card';
+  const v = document.createElement('video');
+  v.controls = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'metadata'; v.src = c.url + '#t=0.1';
+  const n = document.createElement('div'); n.className = 'clip-name'; n.textContent = (c.source ? c.source + '  ·  ' : '') + fmtWhen(c.ts);
+  const m = document.createElement('div'); m.className = 'clip-meta'; m.textContent = c.duration + 's  ·  ' + fmtSize(c.blob.size) + '  ·  ' + c.name;
+  const a = document.createElement('div'); a.className = 'clip-actions';
+  const k = document.createElement('button'); k.className = 'btn small keep-btn';
+  k.onclick = () => { c.kept = !c.kept; dbPutClip(c); renderClips(); };
+  const sv = document.createElement('button'); sv.className = 'btn small'; sv.textContent = '⬇ SAVE';
+  sv.onclick = () => { const l = document.createElement('a'); l.href = c.url; l.download = c.name; document.body.appendChild(l); l.click(); l.remove(); };
+  const d = document.createElement('button'); d.className = 'btn small danger'; d.textContent = '✕ DELETE';
+  d.onclick = () => deleteClip(c.id, true);
+  a.append(k, sv, d);
+  el.append(v, n, m, a);
+  return el;
+}
+
+function renderClips() {
+  const list = $('clipsList');
+  for (const [id, el] of clipEls) if (!clips.some(c => c.id === id)) { el.remove(); clipEls.delete(id); }
+  let shown = 0;
+  clips.forEach((c, i) => {
+    let el = clipEls.get(c.id);
+    if (!el) { el = buildClipEl(c); clipEls.set(c.id, el); }
+    if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null);
+    const show = clipFilter === 'all' || (clipFilter === 'kept' ? c.kept : !c.kept);
+    el.style.display = show ? '' : 'none';
+    if (!show) { const v = el.querySelector('video'); try { v.pause(); } catch (e) {} } else shown++;
+    el.classList.toggle('kept', !!c.kept);
+    el.querySelector('.keep-btn').textContent = c.kept ? '★ KEPT' : '☆ KEEP';
+    el.querySelector('.keep-btn').classList.toggle('success', !!c.kept);
+  });
+  const empty = $('clipsEmpty');
+  empty.style.display = shown ? 'none' : 'block';
+  empty.innerHTML = clips.length
+    ? (clipFilter === 'kept' ? 'No kept clips yet.<br>Tap KEEP on a clip to keep it.' : 'No new clips to review.')
+    : 'No recordings yet.<br>Clips from the cameras land here, or tap Record on an enlarged camera in Viewer.';
+  document.querySelectorAll('#panel-clips [data-f]').forEach(b => b.classList.toggle('success', b.dataset.f === clipFilter));
+  const nNew = clips.filter(c => !c.kept).length;
+  const tab = document.querySelector('.mode-btn[data-mode="clips"]');
+  if (tab) tab.textContent = '🎞 CLIPS' + (nNew ? ' (' + nNew + ')' : '');
+}
+
+function setClipFilter(f) { clipFilter = f; renderClips(); }
+
+function deleteClip(id, ask) {
+  const c = clips.find(x => x.id === id); if (!c) return;
+  if (ask && !confirm('Delete this clip?')) return;
+  const el = clipEls.get(id);
+  if (el) { const v = el.querySelector('video'); try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+  try { URL.revokeObjectURL(c.url); } catch (e) {}
+  dbDelClip(id);
+  clips.splice(clips.indexOf(c), 1);
+  renderClips();
+}
+
+function deleteAllNew() {
+  const list = clips.filter(c => !c.kept);
+  if (!list.length) { toast('Nothing to delete'); return; }
+  if (!confirm('Delete ' + list.length + ' clip' + (list.length > 1 ? 's' : '') + ' you have not kept?')) return;
+  list.forEach(c => deleteClip(c.id, false));
+  toast('Deleted ' + list.length);
 }
 
 function addClip(c) {
+  c.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  c.ts = c.ts || Date.now();
+  c.kept = false;
+  c.url = URL.createObjectURL(c.blob);
   clips.unshift(c);
-  while (clips.length > 20) { const old = clips.pop(); try { URL.revokeObjectURL(old.url); } catch (e) {} }
+  dbPutClip(c);
   renderClips();
+}
+
+// Camera phone: send a finished clip to a viewer in small pieces, so the link stays responsive
+async function sendClip(conn, blob, meta) {
+  if (!conn || !conn.open) return;
+  const buf = await blob.arrayBuffer();
+  const CH = 16000, total = Math.ceil(buf.byteLength / CH);
+  send(conn, { type: 'clipStart', id: meta.id, name: meta.name, duration: meta.duration, ts: meta.ts, mime: meta.mime, total });
+  for (let i = 0; i < total; i++) {
+    if (!conn.open) return;
+    const dc = conn.dataChannel;
+    while (dc && dc.bufferedAmount > 1000000 && conn.open) await new Promise(r => setTimeout(r, 100));
+    send(conn, { type: 'clipPart', id: meta.id, i, data: buf.slice(i * CH, (i + 1) * CH) });
+  }
+  send(conn, { type: 'clipEnd', id: meta.id });
+}
+
+// Viewer phone: put the pieces back together
+function onClipMsg(code, msg) {
+  const r = getRt(code);
+  const inc = r.incoming || (r.incoming = {});
+  if (msg.type === 'clipStart') { inc[msg.id] = { meta: msg, parts: [], got: 0 }; return; }
+  if (msg.type === 'clipPart') {
+    const t = inc[msg.id];
+    if (t && msg.data && !t.parts[msg.i]) { t.parts[msg.i] = msg.data; t.got++; }
+    return;
+  }
+  const t = inc[msg.id]; delete inc[msg.id];
+  if (!t || t.got !== t.meta.total) { log('viewerLog', nameOf(code) + ': clip transfer incomplete', 'err'); return; }
+  const blob = new Blob(t.parts, { type: (t.meta.mime || 'video/webm').split(';')[0] });
+  addClip({ name: t.meta.name, blob, duration: t.meta.duration, ts: t.meta.ts, source: nameOf(code) });
+  log('viewerLog', nameOf(code) + ': clip received', 'ok');
+  toast('New clip from ' + nameOf(code));
 }
 
 // ── Camera-side mic meter, detection & auto-record ─────────────────────────
@@ -1478,11 +1619,11 @@ function saveCamClip(chunks, mime, reason, started) {
   const ext = mime.includes('mp4') ? 'mp4' : 'webm';
   const blob = new Blob(chunks, { type: mime.split(';')[0] });
   const name = 'securecam_' + safeFile(myName) + '_' + nowStr() + '_' + reason + '.' + ext;
-  const url = URL.createObjectURL(blob);
-  addClip({ name, url, duration: Math.round((Date.now() - started) / 1000) });
-  const a = document.createElement('a'); a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  log('camLog', 'Saved to Downloads: ' + name, 'ok');
+  const dur = Math.round((Date.now() - started) / 1000);
+  addClip({ name, blob, duration: dur, source: myName });
+  log('camLog', 'Clip saved: ' + name, 'ok');
+  const meta = { id: name, name, duration: dur, ts: Date.now(), mime: blob.type };
+  for (const v of viewers.values()) sendClip(v.conn, blob, meta).catch(() => {});
 }
 
 function toggleAutoRec() {
@@ -1513,7 +1654,7 @@ async function testTurn() {
 // ── Init ───────────────────────────────────────────────────────────────────
 $('myCode').textContent = myCode;
 $('camName').value = myName;
-renderClips();
+loadClips();
 updateAutoRecUI();
 log('camLog', 'Ready. Tap Start Cam to go live.');
 log('viewerLog', 'Ready.');
