@@ -495,6 +495,8 @@ setInterval(() => {
 }, 10000);
 
 function handleViewerConn(conn) {
+  log('camLog', 'Viewer is connecting...');
+  try { const pc0 = conn.peerConnection; if (pc0) pc0.addEventListener('iceconnectionstatechange', () => log('camLog', 'Viewer network ' + pc0.iceConnectionState)); } catch (e) {}
   conn.on('data', msg => onViewerMsg(conn, msg));
   conn.on('close', () => dropViewer(conn.peer, conn));
   conn.on('error', () => dropViewer(conn.peer, conn));
@@ -743,10 +745,11 @@ async function ensureViewer() {
   viewPeer.on('error', err => {
     if (err.type === 'peer-unavailable') {
       const m = String(err.message || '').match(/securecam-([A-Z0-9]{4})\b/);
+      if (m) log('viewerLog', m[1] + ': not found on the server (camera not started, or not online)', 'err');
       if (m && rt[m[1]]) { teardown(m[1]); setCamState(m[1], 'offline'); scheduleRetry(m[1]); }
       return;
     }
-    log('viewerLog', 'Error: ' + err.type, 'err');
+    log('viewerLog', 'Error: ' + err.type + ' ' + (err.message || ''), 'err');
   });
   viewPeer.on('call', onCamCall);
 }
@@ -776,16 +779,21 @@ function connectCam(code) {
   const conn = viewPeer.connect(PREFIX + code, { reliable: true });
   if (!conn) { scheduleRetry(code); return; }
   r.conn = conn; r.authed = false;
-  conn.on('open', () => send(conn, { type: 'hello', pin: PIN }));
+  try { const pc0 = conn.peerConnection; if (pc0) pc0.addEventListener('iceconnectionstatechange', () => log('viewerLog', nameOf(code) + ': network ' + pc0.iceConnectionState)); } catch (e) {}
+  conn.on('open', () => { log('viewerLog', nameOf(code) + ': link open, sending PIN'); send(conn, { type: 'hello', pin: PIN }); });
   conn.on('data', msg => onCamMsg(code, conn, msg));
   conn.on('close', () => {
     if (r.conn !== conn) return;
+    log('viewerLog', nameOf(code) + ': link closed', 'err');
     teardown(code);
     if (r.state !== 'badpin') { setCamState(code, 'offline'); scheduleRetry(code); }
   });
-  conn.on('error', () => {});
+  conn.on('error', e => log('viewerLog', nameOf(code) + ': link error ' + ((e && (e.type || e.message)) || e), 'err'));
   r.authTimer = setTimeout(() => {
-    if (r.conn === conn && !r.authed) { teardown(code); setCamState(code, 'offline'); scheduleRetry(code); }
+    if (r.conn === conn && !r.authed) {
+      log('viewerLog', nameOf(code) + (conn.open ? ': camera did not answer the PIN check' : ': link never opened after 15s (network path blocked)'), 'err');
+      teardown(code); setCamState(code, 'offline'); scheduleRetry(code);
+    }
   }, 15000);
 }
 
